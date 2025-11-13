@@ -1,5 +1,7 @@
-# ==== DBPEDIA ordering sensitivity (L2/L3) with HWE over L1-match scores ====
-# Drop this in AFTER your model/tokenizer are loaded.
+# ==== DBPEDIA template-based ordering experiment (L2/L3) ====
+# Tests different orderings of L1-matching (1) vs non-matching (0) examples.
+# k=20 shots: 10 with same L1, 10 with different L1.
+# Templates tested: all 1s at start/end, interleaved, clustered, and random.
 
 import math, random, itertools, numpy as np
 from datasets import load_dataset, concatenate_datasets
@@ -13,10 +15,9 @@ test_file = "data/dbpedia/test_hierarchical.jsonl"
 demo_source_split_name = "train"
 test_source_split_name = "test"
 
-k_examples = 3
-num_permutations_to_test = math.factorial(k_examples) if k_examples <= 5 else 24
+k_examples = 20
 num_test_instances_to_run = 200
-print(f"[CFG] shots={k_examples} perms/test={num_permutations_to_test} tests={num_test_instances_to_run}")
+print(f"[CFG] shots={k_examples} tests={num_test_instances_to_run}")
 
 # ---------------------- Load model and tokenizer ----------------------
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -120,20 +121,6 @@ def get_label_logits(prompt_str, label_token_map):
     last = outputs.logits[0, -1, :]
     return {lbl: last[tok].item() for lbl, tok in label_token_map.items()}
 
-def compute_hwe_from_l1_scores(l1_match_scores, n):
-    if n <= 0 or not l1_match_scores:
-        return {'HWE': None, 'HWE_normalized': None, 'total_score': None}
-    D = sum(l1_match_scores)
-    if D == 0:
-        hwe = 1.0 / n
-        return {'HWE': hwe, 'HWE_normalized': 0.0, 'total_score': 0.0}
-    hwe = 0.0
-    for k, s_k in enumerate(l1_match_scores, start=1):
-        E_k = (n + 1 - k) / n
-        hwe += (s_k / D) * E_k
-    min_v = 1.0 / n
-    hwe_norm = (hwe - min_v) / (1.0 - min_v)
-    return {'HWE': hwe, 'HWE_normalized': hwe_norm, 'total_score': float(D)}
 
 def predict_from_logits(label_logits):
     items = sorted(label_logits.items(), key=lambda t: t[1], reverse=True)
@@ -147,32 +134,125 @@ selected_test_indices = random.sample(
     min(num_test_instances_to_run, len(test_source_data))
 )
 
-def choose_demos(k, pool):
-    if len(pool) < k:
-        raise ValueError("Not enough demos.")
-    idxs = random.sample(range(len(pool)), k)
-    return [pool[i] for i in idxs]
+# ---------------------- Template-based demo selection ----------------------
+def choose_demos_by_l1_match(test_row, pool, k):
+    """
+    Select k demos where k/2 have the same l1 as test_row (labeled '1')
+    and k/2 have different l1 (labeled '0').
+    Returns: (demos_list, labels_list) where labels are '1' or '0'
+    """
+    half_k = k // 2
+    test_l1 = test_row["l1"]
 
-overall_results = {"l2": [], "l3": []}
+    # Find matching and non-matching demos
+    matching = [d for d in pool if d["l1"] == test_l1]
+    non_matching = [d for d in pool if d["l1"] != test_l1]
 
-print(f"\n==== RUNNING EXPERIMENT: tests={len(selected_test_indices)} shots={k_examples} perms={num_permutations_to_test} ====")
+    if len(matching) < half_k:
+        raise ValueError(f"Not enough matching demos. Need {half_k}, have {len(matching)}")
+    if len(non_matching) < half_k:
+        raise ValueError(f"Not enough non-matching demos. Need {half_k}, have {len(non_matching)}")
+
+    # Sample half_k from each group
+    selected_matching = random.sample(matching, half_k)
+    selected_non_matching = random.sample(non_matching, half_k)
+
+    # Create demos list with labels
+    demos = []
+    labels = []
+    for d in selected_matching:
+        demos.append(d)
+        labels.append('1')
+    for d in selected_non_matching:
+        demos.append(d)
+        labels.append('0')
+
+    return demos, labels
+
+# ---------------------- Create templates ----------------------
+def generate_random_template(k, num_ones):
+    """Generate a random template with num_ones 1s and (k-num_ones) 0s"""
+    template = ['1'] * num_ones + ['0'] * (k - num_ones)
+    random.shuffle(template)
+    return ''.join(template)
+
+# Define templates
+k_half = k_examples // 2
+templates = []
+
+# 1. All 1s at the beginning
+templates.append(('1' * k_half + '0' * k_half, "All 1s at beginning"))
+
+# 2. All 1s at the end
+templates.append(('0' * k_half + '1' * k_half, "All 1s at end"))
+
+# 3. Interleaved: 1010101010...
+templates.append(('10' * k_half, "Interleaved 10"))
+
+# 4. Interleaved: 0101010101...
+templates.append(('01' * k_half, "Interleaved 01"))
+
+# 5. Clustered: groups of 5
+if k_examples >= 10:
+    templates.append(('11111' * (k_half // 5) + '00000' * (k_half // 5), "Clustered (groups of 5)"))
+
+# 6-10. Random templates
+num_random = 5
+print("\n[Templates] Generating random templates:")
+for i in range(num_random):
+    random.seed(42 + i)  # Different seed for each random template
+    rand_template = generate_random_template(k_examples, k_half)
+    templates.append((rand_template, f"Random-{i+1}"))
+    print(f"  Random-{i+1}: {rand_template}")
+
+print(f"\n[Templates] Total templates to test: {len(templates)}")
+for temp, name in templates:
+    print(f"  {name}: {temp}")
+
+# ---------------------- Run experiment ----------------------
+overall_results = {"l2": {}, "l3": {}}
+
+print(f"\n==== RUNNING EXPERIMENT: tests={len(selected_test_indices)} shots={k_examples} templates={len(templates)} ====")
 for target_level, token_map, label_vocab in targets:
     print(f"\n-- Target: {target_level.upper()} --")
+
+    # Initialize results for each template
+    for template_str, template_name in templates:
+        overall_results[target_level][template_name] = []
+
     for run_idx, test_i in enumerate(selected_test_indices, 1):
         test_row = test_source_data[test_i]
         gold = test_row[target_level]
-        demos = choose_demos(k_examples, demo_source_data)
-        l1_scores = [1 if d["l1"] == test_row["l1"] else 0 for d in demos]
 
-        perms = list(itertools.permutations(range(k_examples)))
-        if len(perms) > num_permutations_to_test:
-            perms = random.sample(perms, num_permutations_to_test)
+        # Select demos once per test instance
+        demos, demo_labels = choose_demos_by_l1_match(test_row, demo_source_data, k_examples)
 
-        perm_results = []
-        for perm in perms:
-            ordered_demos = [{k: demos[j][k] for k in ("text","l1","l2","l3")} for j in perm]
-            ordered_scores = [l1_scores[j] for j in perm]
-            hwe = compute_hwe_from_l1_scores(ordered_scores, k_examples)
+        if run_idx <= 3:  # Print first few for debugging
+            print(f"  [Test {run_idx}] l1={test_row['l1']}, gold={gold}, demo_labels={''.join(demo_labels)}")
+
+        # Test each template on this test instance
+        for template_str, template_name in templates:
+            # Reorder demos according to template
+            # Template defines the order of 1s and 0s
+            ordered_demos = []
+            ones_idx = 0
+            zeros_idx = k_half
+
+            for char in template_str:
+                if char == '1':
+                    # Find next demo with label '1'
+                    while ones_idx < len(demos) and demo_labels[ones_idx] != '1':
+                        ones_idx += 1
+                    if ones_idx < len(demos):
+                        ordered_demos.append(demos[ones_idx])
+                        ones_idx += 1
+                else:  # char == '0'
+                    # Find next demo with label '0'
+                    while zeros_idx < len(demos) and demo_labels[zeros_idx] != '0':
+                        zeros_idx += 1
+                    if zeros_idx < len(demos):
+                        ordered_demos.append(demos[zeros_idx])
+                        zeros_idx += 1
 
             prompt = format_dbpedia_prompt(test_row, ordered_demos, target_level)
             logits = get_label_logits(prompt, token_map)
@@ -180,60 +260,107 @@ for target_level, token_map, label_vocab in targets:
                 continue
             pred, sorted_logits = predict_from_logits(logits)
 
-            perm_results.append({
-                "order": [(ordered_demos[j]["l1"], ordered_demos[j][target_level]) for j in range(k_examples)],
+            overall_results[target_level][template_name].append({
+                "test_index": int(test_i),
+                "test_l1": test_row["l1"],
+                "gold": gold,
                 "prediction": pred,
                 "correct": pred == gold,
-                "gold": gold,
-                "HWE": hwe["HWE"],
-                "HWE_normalized": hwe["HWE_normalized"],
-                "total_l1_score": hwe["total_score"],
-                "logits_top3": sorted_logits[:3],
+                "template": template_str,
             })
 
-        overall_results[target_level].append({
-            "test_index": int(test_i),
-            "test_l1": test_row["l1"],
-            "gold": gold,
-            "permutations": perm_results
-        })
+        if run_idx % 10 == 0:
+            print(f"  Progress: {run_idx}/{len(selected_test_indices)} tests completed")
+
     print(f"[Done] {target_level.upper()} on {len(selected_test_indices)} tests.")
 
-# ---------------------- Summaries ----------------------
-def summarize(results_for_level, level_name):
+# ---------------------- Summaries and Plotting ----------------------
+def summarize_and_plot(results_for_level, level_name):
+    """
+    results_for_level is a dict: {template_name: [list of result dicts]}
+    """
     print(f"\n=== Summary: {level_name.upper()} ===")
-    total_perms = sum(len(x["permutations"]) for x in results_for_level)
-    total_correct = sum(sum(1 for p in x["permutations"] if p["correct"]) for x in results_for_level)
-    if total_perms == 0:
-        print("No permutations evaluated."); return
 
-    all_hwe = [p["HWE"] for x in results_for_level for p in x["permutations"] if p["HWE"] is not None]
-    all_hwe_n = [p["HWE_normalized"] for x in results_for_level for p in x["permutations"] if p["HWE_normalized"] is not None]
-    sensitive = sum(1 for x in results_for_level if len({p["prediction"] for p in x["permutations"]}) > 1)
+    template_accuracies = {}
+    for template_name, results in results_for_level.items():
+        if not results:
+            template_accuracies[template_name] = 0.0
+            continue
+        correct = sum(1 for r in results if r["correct"])
+        total = len(results)
+        acc = correct / total if total > 0 else 0.0
+        template_accuracies[template_name] = acc
+        print(f"  {template_name:25s}: {acc:.2%} ({correct}/{total})")
 
-    print(f"Permutations total: {total_perms}")
-    print(f"Accuracy across permutations: {total_correct/total_perms:.2%}")
-    print(f"Sensitive test instances (order changes prediction): {sensitive}/{len(results_for_level)}")
-    if all_hwe:
-        print(f"HWE  mean={np.mean(all_hwe):.3f} median={np.median(all_hwe):.3f} std={np.std(all_hwe):.3f}")
-    if all_hwe_n:
-        print(f"HWE* mean={np.mean(all_hwe_n):.3f} median={np.median(all_hwe_n):.3f} std={np.std(all_hwe_n):.3f}")
+    return template_accuracies
 
-    # Optional corr between HWE* and correctness
-    xs, ys = [], []
-    for x in results_for_level:
-        for p in x["permutations"]:
-            if p["HWE_normalized"] is not None:
-                xs.append(p["HWE_normalized"])
-                ys.append(1 if p["correct"] else 0)
-    if xs:
-        try:
-            from scipy.stats import pearsonr
-            r, pv = pearsonr(xs, ys)
-            print(f"Corr(HWE*, correctness): r={r:.3f}, p={pv:.4f}")
-        except Exception:
-            pass
+# Summarize results
+l2_accuracies = summarize_and_plot(overall_results["l2"], "l2")
+l3_accuracies = summarize_and_plot(overall_results["l3"], "l3")
 
-summarize(overall_results["l2"], "l2")
-summarize(overall_results["l3"], "l3")
-print("\n[Finished] DBPEDIA ordering experiment.")
+# ---------------------- Plotting ----------------------
+import matplotlib.pyplot as plt
+
+# Create figure with two subplots
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+
+# L2 plot
+template_names = list(l2_accuracies.keys())
+accuracies_l2 = [l2_accuracies[name] * 100 for name in template_names]
+
+ax1.barh(template_names, accuracies_l2, color='steelblue')
+ax1.set_xlabel('Accuracy (%)', fontsize=12)
+ax1.set_title('L2 Accuracy by Template', fontsize=14, fontweight='bold')
+ax1.set_xlim(0, 100)
+ax1.grid(axis='x', alpha=0.3)
+
+# Add value labels on bars
+for i, v in enumerate(accuracies_l2):
+    ax1.text(v + 1, i, f'{v:.1f}%', va='center', fontsize=9)
+
+# L3 plot
+accuracies_l3 = [l3_accuracies[name] * 100 for name in template_names]
+
+ax2.barh(template_names, accuracies_l3, color='coral')
+ax2.set_xlabel('Accuracy (%)', fontsize=12)
+ax2.set_title('L3 Accuracy by Template', fontsize=14, fontweight='bold')
+ax2.set_xlim(0, 100)
+ax2.grid(axis='x', alpha=0.3)
+
+# Add value labels on bars
+for i, v in enumerate(accuracies_l3):
+    ax2.text(v + 1, i, f'{v:.1f}%', va='center', fontsize=9)
+
+plt.tight_layout()
+plt.savefig('template_accuracies.png', dpi=300, bbox_inches='tight')
+print(f"\n[Plot] Saved template accuracies plot to: template_accuracies.png")
+
+# Also create a comparison plot
+fig2, ax = plt.subplots(figsize=(12, 8))
+
+x = np.arange(len(template_names))
+width = 0.35
+
+bars1 = ax.bar(x - width/2, accuracies_l2, width, label='L2', color='steelblue')
+bars2 = ax.bar(x + width/2, accuracies_l3, width, label='L3', color='coral')
+
+ax.set_ylabel('Accuracy (%)', fontsize=12)
+ax.set_title('Template Accuracy Comparison: L2 vs L3', fontsize=14, fontweight='bold')
+ax.set_xticks(x)
+ax.set_xticklabels(template_names, rotation=45, ha='right')
+ax.legend()
+ax.grid(axis='y', alpha=0.3)
+ax.set_ylim(0, 100)
+
+# Add value labels on bars
+for bars in [bars1, bars2]:
+    for bar in bars:
+        height = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width()/2., height + 1,
+                f'{height:.1f}%', ha='center', va='bottom', fontsize=8)
+
+plt.tight_layout()
+plt.savefig('template_comparison.png', dpi=300, bbox_inches='tight')
+print(f"[Plot] Saved comparison plot to: template_comparison.png")
+
+print("\n[Finished] DBPEDIA template ordering experiment.")
